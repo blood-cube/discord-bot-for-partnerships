@@ -2,8 +2,9 @@ import asyncio
 import json
 import logging
 import os
-from dataclasses import dataclass
-from datetime import datetime
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -45,6 +46,8 @@ class BotConfig:
     timezone: str
     post_times: list[str]
     post_interval_days: int
+    post_days_of_week: list[str] | None
+    moderation: dict | None
 
 
 @dataclass
@@ -52,6 +55,23 @@ class RuntimeState:
     """Состояние рантайма для ротации рекламных объявлений."""
 
     next_ad_index: int = 0
+
+
+@dataclass
+class ModerationState:
+    """Состояние для отслеживания активности пользователей в автомодерации."""
+
+    user_messages: dict[int, list[datetime]] = None
+    user_last_messages: dict[int, str] = None
+    user_warns: dict[int, int] = None
+
+    def __post_init__(self) -> None:
+        if self.user_messages is None:
+            self.user_messages = {}
+        if self.user_last_messages is None:
+            self.user_last_messages = {}
+        if self.user_warns is None:
+            self.user_warns = {}
 
 
 class AdsBot(discord.Client):
@@ -62,6 +82,8 @@ class AdsBot(discord.Client):
 
         intents = discord.Intents.none()
         intents.guilds = True
+        intents.messages = True
+        intents.message_content = True
         super().__init__(intents=intents)
 
         self.tree = discord.app_commands.CommandTree(self)
@@ -71,6 +93,7 @@ class AdsBot(discord.Client):
         self.runtime_state = RuntimeState()
         self.config: BotConfig | None = None
         self.ads_data: AdsFile | None = None
+        self.moderation_state = ModerationState()
         self.lock = asyncio.Lock()
         self._register_commands()
 
@@ -145,6 +168,105 @@ class AdsBot(discord.Client):
 
         return sorted(validated)
 
+    def _validate_moderation_config(self, value: Any) -> dict | None:
+        """Проверяем и нормализуем конфигурацию модерации."""
+
+        if value is None:
+            return None
+
+        if not isinstance(value, dict):
+            raise ValueError("Поле 'moderation' должно быть объектом или null.")
+
+        validated = {}
+
+        # Проверяем enabled
+        enabled = value.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("moderation.enabled должен быть boolean.")
+        validated["enabled"] = enabled
+
+        # Проверяем monitored_channels
+        monitored = value.get("monitored_channels")
+        if monitored is None:
+            validated["monitored_channels"] = None
+        elif isinstance(monitored, list):
+            if not all(isinstance(x, int) and x > 0 for x in monitored):
+                raise ValueError("moderation.monitored_channels должен содержать только положительные числа (ID каналов).")
+            validated["monitored_channels"] = monitored
+        else:
+            raise ValueError("moderation.monitored_channels должен быть списком ID каналов или null (все каналы).")
+
+        # Проверяем excluded_roles
+        excluded = value.get("excluded_roles")
+        if excluded is None:
+            validated["excluded_roles"] = []
+        elif isinstance(excluded, list):
+            if not all(isinstance(x, int) and x > 0 for x in excluded):
+                raise ValueError("moderation.excluded_roles должен содержать только положительные числа (ID ролей).")
+            validated["excluded_roles"] = excluded
+        else:
+            raise ValueError("moderation.excluded_roles должен быть списком ID ролей.")
+
+        # Проверяем bad_words
+        bad_words = value.get("bad_words", [])
+        if not isinstance(bad_words, list):
+            raise ValueError("moderation.bad_words должен быть списком строк.")
+        validated["bad_words"] = [str(w).lower().strip() for w in bad_words if str(w).strip()]
+
+        # Проверяем антиспам настройки
+        validated["anti_spam_enabled"] = bool(value.get("anti_spam_enabled", True))
+        validated["anti_spam_messages"] = int(value.get("anti_spam_messages", 5))
+        validated["anti_spam_window_seconds"] = int(value.get("anti_spam_window_seconds", 10))
+
+        # Проверяем антифлуд настройки
+        validated["anti_flood_enabled"] = bool(value.get("anti_flood_enabled", True))
+        validated["anti_flood_cooldown_seconds"] = int(value.get("anti_flood_cooldown_seconds", 5))
+        validated["anti_flood_mute_minutes"] = int(value.get("anti_flood_mute_minutes", 1))
+
+        # Проверяем фильтр ссылок
+        validated["block_links"] = bool(value.get("block_links", False))
+        validated["allowed_domains"] = [str(d).lower().strip() for d in value.get("allowed_domains", []) if str(d).strip()]
+
+        # Проверяем капслок
+        validated["block_caps"] = bool(value.get("block_caps", False))
+        validated["caps_min_length"] = int(value.get("caps_min_length", 10))
+        validated["caps_percentage"] = int(value.get("caps_percentage", 70))
+
+        # Канал для логов
+        log_channel = value.get("log_channel_id")
+        validated["log_channel_id"] = int(log_channel) if isinstance(log_channel, int) and log_channel > 0 else None
+
+        # Таймауты
+        validated["mute_duration_minutes"] = int(value.get("mute_duration_minutes", 5))
+
+        return validated
+
+    def _validate_days_of_week(self, value: Any) -> list[str] | None:
+        """Проверяем дни недели: mon, tue, wed, thu, fri, sat, sun."""
+
+        if value is None:
+            return None
+
+        if not isinstance(value, list):
+            raise ValueError("Поле 'post_days_of_week' должно быть списком или null.")
+
+        valid_days = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+        validated: list[str] = []
+
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("Каждый день недели должен быть строкой (mon, tue, wed, thu, fri, sat, sun).")
+
+            normalized = item.strip().lower()
+            if normalized not in valid_days:
+                raise ValueError(f"Некорректный день недели: '{item}'. Допустимые: mon, tue, wed, thu, fri, sat, sun.")
+            validated.append(normalized)
+
+        if len(set(validated)) != len(validated):
+            raise ValueError("В 'post_days_of_week' есть дублирующиеся значения.")
+
+        return validated if validated else None
+
     def load_config(self) -> BotConfig:
         """Загружаем и валидируем конфигурацию расписания и канала."""
 
@@ -162,6 +284,10 @@ class AdsBot(discord.Client):
             post_interval_days = raw.get("post_interval_days", 1)
             if not isinstance(post_interval_days, int) or post_interval_days < 1 or post_interval_days > 31:
                 raise ValueError("Поле 'post_interval_days' должно быть целым числом от 1 до 31.")
+
+            post_days_of_week = self._validate_days_of_week(raw.get("post_days_of_week"))
+            moderation = self._validate_moderation_config(raw.get("moderation"))
+
             ZoneInfo(timezone)
 
             config = BotConfig(
@@ -169,6 +295,8 @@ class AdsBot(discord.Client):
                 timezone=timezone,
                 post_times=post_times,
                 post_interval_days=post_interval_days,
+                post_days_of_week=post_days_of_week,
+                moderation=moderation,
             )
         except ZoneInfoNotFoundError as exc:
             raise ValueError(f"Неизвестный timezone: {raw.get('timezone')}") from exc
@@ -335,7 +463,14 @@ class AdsBot(discord.Client):
 
         self.scheduler.remove_all_jobs()
         tz = ZoneInfo(self.config.timezone)
-        day_expression = "*" if self.config.post_interval_days == 1 else f"*/{self.config.post_interval_days}"
+
+        # Определяем выражение для дней: либо конкретные дни недели, либо интервал
+        if self.config.post_days_of_week:
+            day_of_week = ",".join(self.config.post_days_of_week)
+            day_expression = "*"
+        else:
+            day_of_week = "*"
+            day_expression = "*" if self.config.post_interval_days == 1 else f"*/{self.config.post_interval_days}"
 
         for idx, post_time in enumerate(self.config.post_times):
             hour, minute = post_time.split(":")
@@ -343,6 +478,7 @@ class AdsBot(discord.Client):
                 self.send_scheduled_ad,
                 trigger="cron",
                 day=day_expression,
+                day_of_week=day_of_week,
                 hour=int(hour),
                 minute=int(minute),
                 timezone=tz,
@@ -353,9 +489,10 @@ class AdsBot(discord.Client):
         if not self.scheduler.running:
             self.scheduler.start()
 
+        days_info = ", ".join(self.config.post_days_of_week) if self.config.post_days_of_week else f"интервал {self.config.post_interval_days} дн."
         logger.info(
-            "Расписание обновлено. Интервал дней: %s. Времена: %s",
-            self.config.post_interval_days,
+            "Расписание обновлено. Дни: %s. Времена: %s",
+            days_info,
             ", ".join(self.config.post_times),
         )
 
@@ -683,6 +820,404 @@ class AdsBot(discord.Client):
                     names.append(ad.name)
 
             return [discord.app_commands.Choice(name=name[:100], value=name) for name in names[:25]]
+
+        @self.tree.command(name="mod_mute", description="Выдать таймаут пользователю")
+        @discord.app_commands.describe(
+            user="Пользователь для мута",
+            duration_minutes="Длительность в минутах (1-40320)",
+            reason="Причина мута",
+        )
+        async def mod_mute(
+            interaction: discord.Interaction,
+            user: discord.Member,
+            duration_minutes: int = 5,
+            reason: str = "Нарушение правил",
+        ) -> None:
+            """Команда для выдачи таймаута пользователю."""
+
+            if not self._is_admin(interaction):
+                await interaction.response.send_message(
+                    "Недостаточно прав. Нужны права администратора.",
+                    ephemeral=True,
+                )
+                return
+
+            if duration_minutes < 1 or duration_minutes > 40320:
+                await interaction.response.send_message(
+                    "Длительность должна быть от 1 до 40320 минут (28 дней).",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                duration = discord.utils.utcnow() + timedelta(minutes=duration_minutes)
+                await user.timeout(duration, reason=reason)
+                await interaction.followup.send(
+                    f"Пользователь {user.mention} получил таймаут на {duration_minutes} мин. Причина: {reason}",
+                    ephemeral=True,
+                )
+                await self._log_moderation_action(
+                    interaction.guild, "MUTE", user, interaction.user, reason, duration_minutes
+                )
+            except discord.Forbidden:
+                await interaction.followup.send("Нет прав для выдачи таймаута.", ephemeral=True)
+            except discord.DiscordException as exc:
+                logger.exception("Ошибка в /mod_mute: %s", exc)
+                await interaction.followup.send(f"Ошибка: {exc}", ephemeral=True)
+
+        @self.tree.command(name="mod_warn", description="Выдать предупреждение пользователю")
+        @discord.app_commands.describe(
+            user="Пользователь для предупреждения",
+            reason="Причина предупреждения",
+        )
+        async def mod_warn(
+            interaction: discord.Interaction,
+            user: discord.Member,
+            reason: str = "Нарушение правил",
+        ) -> None:
+            """Команда для выдачи предупреждения пользователю."""
+
+            if not self._is_admin(interaction):
+                await interaction.response.send_message(
+                    "Недостаточно прав. Нужны права администратора.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                self.moderation_state.user_warns[user.id] = self.moderation_state.user_warns.get(user.id, 0) + 1
+                warn_count = self.moderation_state.user_warns[user.id]
+
+                await interaction.followup.send(
+                    f"Пользователь {user.mention} получил предупреждение ({warn_count}/3). Причина: {reason}",
+                    ephemeral=True,
+                )
+
+                # Если 3 предупреждения - автомут
+                if warn_count >= 3:
+                    duration_minutes = 30
+                    duration = discord.utils.utcnow() + timedelta(minutes=duration_minutes)
+                    await user.timeout(duration, reason="3 предупреждения")
+                    await interaction.followup.send(
+                        f"Автоматический мут на {duration_minutes} минут за 3 предупреждения.",
+                        ephemeral=True,
+                    )
+                    self.moderation_state.user_warns[user.id] = 0
+
+                await self._log_moderation_action(
+                    interaction.guild, "WARN", user, interaction.user, reason, warn_count
+                )
+            except discord.DiscordException as exc:
+                logger.exception("Ошибка в /mod_warn: %s", exc)
+                await interaction.followup.send(f"Ошибка: {exc}", ephemeral=True)
+
+        @self.tree.command(name="mod_clear", description="Очистить сообщения в канале")
+        @discord.app_commands.describe(
+            amount="Количество сообщений для удаления (1-100)",
+            user="Удалить только сообщения этого пользователя (опционально)",
+        )
+        async def mod_clear(
+            interaction: discord.Interaction,
+            amount: int = 10,
+            user: discord.Member | None = None,
+        ) -> None:
+            """Команда для очистки сообщений в канале."""
+
+            if not self._is_admin(interaction):
+                await interaction.response.send_message(
+                    "Недостаточно прав. Нужны права администратора.",
+                    ephemeral=True,
+                )
+                return
+
+            if amount < 1 or amount > 100:
+                await interaction.response.send_message(
+                    "Количество должно быть от 1 до 100.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                if not isinstance(interaction.channel, discord.TextChannel):
+                    await interaction.followup.send("Команда работает только в текстовых каналах.", ephemeral=True)
+                    return
+
+                def check(msg: discord.Message) -> bool:
+                    if user is None:
+                        return True
+                    return msg.author.id == user.id
+
+                deleted = await interaction.channel.purge(limit=amount, check=check)
+                await interaction.followup.send(f"Удалено {len(deleted)} сообщений.", ephemeral=True)
+
+                await self._log_moderation_action(
+                    interaction.guild, "CLEAR", interaction.user, interaction.user,
+                    f"Удалено {len(deleted)} сообщений", amount
+                )
+            except discord.Forbidden:
+                await interaction.followup.send("Нет прав для удаления сообщений.", ephemeral=True)
+            except discord.DiscordException as exc:
+                logger.exception("Ошибка в /mod_clear: %s", exc)
+                await interaction.followup.send(f"Ошибка: {exc}", ephemeral=True)
+
+        @self.tree.command(name="mod_ban", description="Забанить пользователя")
+        @discord.app_commands.describe(
+            user="Пользователь для бана",
+            reason="Причина бана",
+            delete_messages_days="Удалить сообщения за последние N дней (0-7)",
+        )
+        async def mod_ban(
+            interaction: discord.Interaction,
+            user: discord.Member,
+            reason: str = "Нарушение правил",
+            delete_messages_days: int = 0,
+        ) -> None:
+            """Команда для бана пользователя."""
+
+            if not self._is_admin(interaction):
+                await interaction.response.send_message(
+                    "Недостаточно прав. Нужны права администратора.",
+                    ephemeral=True,
+                )
+                return
+
+            if delete_messages_days < 0 or delete_messages_days > 7:
+                await interaction.response.send_message(
+                    "delete_messages_days должно быть от 0 до 7.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                await interaction.guild.ban(user, reason=reason, delete_message_days=delete_messages_days)
+                await interaction.followup.send(
+                    f"Пользователь {user.mention} забанен. Причина: {reason}",
+                    ephemeral=True,
+                )
+                await self._log_moderation_action(
+                    interaction.guild, "BAN", user, interaction.user, reason, None
+                )
+            except discord.Forbidden:
+                await interaction.followup.send("Нет прав для бана.", ephemeral=True)
+            except discord.DiscordException as exc:
+                logger.exception("Ошибка в /mod_ban: %s", exc)
+                await interaction.followup.send(f"Ошибка: {exc}", ephemeral=True)
+
+        @self.tree.command(name="mod_unwarn", description="Сбросить предупреждения пользователю")
+        @discord.app_commands.describe(user="Пользователь для сброса предупреждений")
+        async def mod_unwarn(
+            interaction: discord.Interaction,
+            user: discord.Member,
+        ) -> None:
+            """Команда для сброса предупреждений пользователя."""
+
+            if not self._is_admin(interaction):
+                await interaction.response.send_message(
+                    "Недостаточно прав. Нужны права администратора.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                previous_warns = self.moderation_state.user_warns.get(user.id, 0)
+                self.moderation_state.user_warns[user.id] = 0
+                await interaction.followup.send(
+                    f"Предупреждения пользователя {user.mention} сброшены (было: {previous_warns}).",
+                    ephemeral=True,
+                )
+                await self._log_moderation_action(
+                    interaction.guild, "UNWARN", user, interaction.user, "Сброс предупреждений", None
+                )
+            except discord.DiscordException as exc:
+                logger.exception("Ошибка в /mod_unwarn: %s", exc)
+                await interaction.followup.send(f"Ошибка: {exc}", ephemeral=True)
+
+    async def _log_moderation_action(
+        self,
+        guild: discord.Guild | None,
+        action: str,
+        target: discord.Member | discord.User,
+        moderator: discord.Member | discord.User,
+        reason: str,
+        duration: int | None,
+    ) -> None:
+        """Логируем действие модерации в канал логов."""
+
+        if self.config is None or self.config.moderation is None:
+            return
+
+        log_channel_id = self.config.moderation.get("log_channel_id")
+        if log_channel_id is None or guild is None:
+            return
+
+        log_channel = guild.get_channel(log_channel_id)
+        if not isinstance(log_channel, discord.TextChannel):
+            return
+
+        embed = discord.Embed(
+            title=f"🚨 Действие модерации: {action}",
+            color=discord.Color.red() if action in ("BAN", "MUTE") else discord.Color.orange(),
+            timestamp=datetime.now().replace(tzinfo=ZoneInfo("UTC"))
+        )
+        embed.add_field(name="👤 Пользователь", value=f"{target} ({target.id})", inline=True)
+        embed.add_field(name="👮 Модератор", value=f"{moderator} ({moderator.id})", inline=True)
+        embed.add_field(name="📋 Причина", value=reason, inline=False)
+        if duration is not None:
+            embed.add_field(name="⏱️ Длительность", value=f"{duration} мин" if isinstance(duration, int) else str(duration), inline=True)
+
+        try:
+            await log_channel.send(embed=embed)
+        except discord.DiscordException:
+            pass
+
+    async def _check_moderation(self, message: discord.Message) -> bool:
+        """Проверяем сообщение на нарушения. Возвращает True если сообщение удалено."""
+
+        if self.config is None or self.config.moderation is None:
+            return False
+
+        mod_config = self.config.moderation
+        if not mod_config.get("enabled", True):
+            return False
+
+        # Проверяем канал
+        if mod_config.get("monitored_channels") is not None:
+            if message.channel.id not in mod_config["monitored_channels"]:
+                return False
+
+        # Проверяем роли пользователя
+        if isinstance(message.author, discord.Member):
+            excluded_roles = mod_config.get("excluded_roles", [])
+            if any(role.id in excluded_roles for role in message.author.roles):
+                return False
+
+        content_lower = message.content.lower()
+        user_id = message.author.id
+
+        # Проверка плохих слов
+        bad_words = mod_config.get("bad_words", [])
+        for word in bad_words:
+            if word in content_lower:
+                await self._moderate_message(message, "Запрещенное слово", f"Найдено: '{word}'")
+                return True
+
+        # Проверка ссылок
+        if mod_config.get("block_links", False):
+            url_pattern = r'https?://(?:[-\w.])+(?:[:\d]+)?(?:/(?:[\w/_.])*(?:\?(?:[\w&=%.])*)?(?:#(?:[\w.])*)?)?'
+            urls = re.findall(url_pattern, message.content)
+            allowed_domains = mod_config.get("allowed_domains", [])
+            for url in urls:
+                domain = urlparse(url).netloc.lower()
+                if not any(allowed in domain for allowed in allowed_domains):
+                    await self._moderate_message(message, "Запрещенная ссылка", f"URL: {url[:50]}...")
+                    return True
+
+        # Проверка капслока
+        if mod_config.get("block_caps", False):
+            caps_min = mod_config.get("caps_min_length", 10)
+            caps_percent = mod_config.get("caps_percentage", 70)
+            if len(message.content) >= caps_min:
+                caps_count = sum(1 for c in message.content if c.isupper())
+                if caps_count / len(message.content) * 100 >= caps_percent:
+                    await self._moderate_message(message, "Капслок", "Слишком много заглавных букв")
+                    return True
+
+        # Антифлуд - проверка повторяющихся сообщений
+        if mod_config.get("anti_flood_enabled", True):
+            last_msg = self.moderation_state.user_last_messages.get(user_id)
+            cooldown = mod_config.get("anti_flood_cooldown_seconds", 5)
+            now = datetime.now()
+
+            if last_msg == message.content:
+                last_time = self.moderation_state.user_messages.get(user_id, [])
+                if last_time and (now - last_time[-1]).total_seconds() < cooldown:
+                    # Выдаем мут за флуд
+                    flood_mute_minutes = mod_config.get("anti_flood_mute_minutes", 1)
+                    if isinstance(message.author, discord.Member):
+                        try:
+                            duration = discord.utils.utcnow() + timedelta(minutes=flood_mute_minutes)
+                            await message.author.timeout(duration, reason="Флуд: повторяющиеся сообщения")
+                        except discord.DiscordException:
+                            pass
+                    await self._moderate_message(message, "Флуд", f"Повторяющиеся сообщения. Мут на {flood_mute_minutes} мин.")
+                    return True
+
+        self.moderation_state.user_last_messages[user_id] = message.content
+
+        # Антиспам - проверка частоты сообщений
+        if mod_config.get("anti_spam_enabled", True):
+            now = datetime.now()
+            window = mod_config.get("anti_spam_window_seconds", 10)
+            limit = mod_config.get("anti_spam_messages", 5)
+
+            user_times = self.moderation_state.user_messages.get(user_id, [])
+            user_times = [t for t in user_times if (now - t).total_seconds() <= window]
+            user_times.append(now)
+            self.moderation_state.user_messages[user_id] = user_times
+
+            if len(user_times) > limit:
+                mute_duration = mod_config.get("mute_duration_minutes", 5)
+                if isinstance(message.author, discord.Member):
+                    try:
+                        duration = discord.utils.utcnow() + timedelta(minutes=mute_duration)
+                        await message.author.timeout(duration, reason="Спам")
+                        await self._moderate_message(message, "Спам", f"Автомут на {mute_duration} мин")
+                        return True
+                    except discord.DiscordException:
+                        await self._moderate_message(message, "Спам", "Удалено за спам")
+                        return True
+
+        return False
+
+    async def _moderate_message(self, message: discord.Message, reason: str, details: str) -> None:
+        """Удаляем сообщение и логируем нарушение."""
+
+        try:
+            await message.delete()
+        except discord.DiscordException:
+            pass
+
+        # Увеличиваем счётчик предупреждений
+        self.moderation_state.user_warns[message.author.id] = self.moderation_state.user_warns.get(message.author.id, 0) + 1
+        warns = self.moderation_state.user_warns[message.author.id]
+
+        # Отправляем ephemeral предупреждение пользователю
+        try:
+            embed = discord.Embed(
+                title="⚠️ Ваше сообщение удалено",
+                description=f"**Причина:** {reason}\n{details}",
+                color=discord.Color.orange(),
+            )
+            embed.add_field(name="Предупреждений", value=f"{warns}/3", inline=True)
+            if warns >= 3:
+                embed.add_field(name="⚠️", value="После 3 предупреждений - автомут!", inline=False)
+            await message.author.send(embed=embed)
+        except discord.DiscordException:
+            pass
+
+        # Логируем
+        if message.guild:
+            await self._log_moderation_action(
+                message.guild, f"AUTO_{reason.upper()}", message.author,
+                self.user or message.guild.me, details, None
+            )
+
+    async def on_message(self, message: discord.Message) -> None:
+        """Обработчик входящих сообщений для автомодерации."""
+
+        # Игнорируем сообщения от ботов и личные сообщения
+        if message.author.bot or message.guild is None:
+            return
+
+        # Проверяем модерацию
+        deleted = await self._check_moderation(message)
+        if deleted:
+            return
 
     async def on_ready(self) -> None:
         """Событие готовности клиента: загружаем данные и синхронизируем команды."""
