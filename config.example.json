@@ -2,9 +2,29 @@
   "channel_id": 1234567890,
   "timezone": "Europe/Moscow",
   "post_times": [
-    "10:00",
+    "10:50",
     "16:30",
     "21:00"
   ],
-  "post_interval_days": 1
+  "post_interval_days": 1,
+  "post_days_of_week": ["mon", "tue", "wed", "thu", "fri"],
+  "moderation": {
+    "enabled": true,
+    "monitored_channels": null,
+    "excluded_roles": [],
+    "bad_words": ["плохоеслово", "мат"],
+    "anti_spam_enabled": true,
+    "anti_spam_messages": 5,
+    "anti_spam_window_seconds": 10,
+    "anti_flood_enabled": true,
+    "anti_flood_cooldown_seconds": 5,
+    "anti_flood_mute_minutes": 1,
+    "block_links": true,
+    "allowed_domains": ["discord.gg", "discord.com", "youtube.com"],
+    "block_caps": true,
+    "caps_min_length": 10,
+    "caps_percentage": 70,
+    "log_channel_id": null,
+    "mute_duration_minutes": 5
+  }
 }
